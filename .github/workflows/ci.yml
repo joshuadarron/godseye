@@ -51,10 +51,10 @@ jobs:
     name: Go Vet & Test
     runs-on: ubuntu-latest
     services:
-      # Backs the auth service's repository and handler tests. Without it those
-      # tests skip rather than fail.
+      # Backs both services' database tests. Without it those tests skip rather
+      # than fail. Keep the image in step with docker-compose.yml.
       postgres:
-        image: timescale/timescaledb:latest-pg16
+        image: timescale/timescaledb-ha:pg16
         env:
           POSTGRES_USER: godseye
           POSTGRES_PASSWORD: godseye
