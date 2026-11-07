@@ -62,7 +62,7 @@ func (b *Broadcaster) Unregister(c *Client) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if _, ok := b.clients[c]; ok {
-		close(c.send)
+		c.closeSend()
 		delete(b.clients, c)
 		slog.Info("client unregistered", "total_clients", len(b.clients))
 	}
@@ -140,9 +140,7 @@ func (b *Broadcaster) fanOut(data []byte) {
 
 		// Fast path: no bounds set yet — send unfiltered raw bytes.
 		if bounds == nil {
-			select {
-			case c.send <- data:
-			default:
+			if !c.trySend(data) {
 				slow = append(slow, c)
 			}
 			continue
@@ -154,9 +152,7 @@ func (b *Broadcaster) fanOut(data []byte) {
 			if err := json.Unmarshal(data, &envelope); err != nil {
 				// Can't parse — send raw to all remaining clients.
 				for _, rc := range clients {
-					select {
-					case rc.send <- data:
-					default:
+					if !rc.trySend(data) {
 						slow = append(slow, rc)
 					}
 				}
@@ -172,9 +168,7 @@ func (b *Broadcaster) fanOut(data []byte) {
 		}
 
 		if !needsFiltering {
-			select {
-			case c.send <- data:
-			default:
+			if !c.trySend(data) {
 				slow = append(slow, c)
 			}
 			continue
@@ -210,9 +204,7 @@ func (b *Broadcaster) fanOut(data []byte) {
 			}
 		}
 
-		select {
-		case c.send <- msg:
-		default:
+		if !c.trySend(msg) {
 			slow = append(slow, c)
 		}
 	}

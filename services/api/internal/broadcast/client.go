@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"log/slog"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -14,8 +15,11 @@ import (
 
 // Client represents a connected WebSocket client.
 type Client struct {
-	conn   *websocket.Conn
-	send   chan []byte
+	conn *websocket.Conn
+	send chan []byte
+	// sendMu guards closed and every send on, and close of, the send channel.
+	sendMu sync.Mutex
+	closed bool
 	b      *Broadcaster
 	bounds atomic.Pointer[models.ViewportBounds]
 
@@ -36,6 +40,33 @@ func NewClient(conn *websocket.Conn, b *Broadcaster) *Client {
 // Bounds returns the client's current viewport bounds, or nil if not yet reported.
 func (c *Client) Bounds() *models.ViewportBounds {
 	return c.bounds.Load()
+}
+
+// trySend queues a message without blocking and reports whether the client kept
+// up. A client that has already disconnected counts as having kept up: there is
+// nothing left to send it and nothing to drop.
+func (c *Client) trySend(msg []byte) bool {
+	c.sendMu.Lock()
+	defer c.sendMu.Unlock()
+	if c.closed {
+		return true
+	}
+	select {
+	case c.send <- msg:
+		return true
+	default:
+		return false
+	}
+}
+
+// closeSend closes the send channel, which makes WritePump exit.
+func (c *Client) closeSend() {
+	c.sendMu.Lock()
+	defer c.sendMu.Unlock()
+	if !c.closed {
+		c.closed = true
+		close(c.send)
+	}
 }
 
 // WritePump reads messages from the send channel and writes them to the WebSocket connection.

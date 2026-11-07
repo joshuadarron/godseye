@@ -2,6 +2,7 @@ package broadcast
 
 import (
 	"encoding/json"
+	"sync"
 	"testing"
 
 	"github.com/joshuadarron/godseye/services/api/internal/models"
@@ -294,4 +295,35 @@ func TestClientBoundsNilUntilReported(t *testing.T) {
 	if got := newTestClient(4, nil).Bounds(); got != nil {
 		t.Errorf("Bounds() = %+v, want nil before any viewport message", got)
 	}
+}
+
+// A client that disconnects while a message is being fanned out must not be
+// sent to on its closed channel: that panic would end the whole process.
+func TestFanOutSurvivesClientsDisconnecting(t *testing.T) {
+	b := newTestBroadcaster()
+
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+					c := newTestClient(1, nil)
+					b.Register(c)
+					b.Unregister(c)
+				}
+			}
+		}()
+	}
+
+	for range 20_000 {
+		b.fanOut([]byte(flightDelta))
+	}
+	close(stop)
+	wg.Wait()
 }
