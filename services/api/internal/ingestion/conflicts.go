@@ -248,22 +248,25 @@ func (w *ConflictWorker) persist(ctx context.Context, entities []models.Conflict
 		var sb strings.Builder
 		sb.WriteString("INSERT INTO conflicts (acled_id, position, event_date, event_type, sub_event_type, actor1, actor2, country, admin1, location, fatalities, notes, source, acled_timestamp, recorded_at) VALUES ")
 
-		args := make([]interface{}, 0, len(batch)*15)
+		// 15 columns, but position takes two parameters.
+		const paramsPerRow = 16
+		args := make([]interface{}, 0, len(batch)*paramsPerRow)
 		for i, e := range batch {
 			if i > 0 {
 				sb.WriteString(",")
 			}
-			p := i * 15
-			fmt.Fprintf(&sb, "($%d,ST_SetSRID(ST_MakePoint($%d,$%d),4326)::geography,$%d,$%d,$%d,$%d,$%d,$%d,$%d,$%d,$%d,$%d,$%d,$%d)",
-				p+1, p+2, p+3, p+4, p+5, p+6, p+7, p+8, p+9, p+10, p+11, p+12, p+13, p+14, p+15)
+			p := i * paramsPerRow
+			fmt.Fprintf(&sb, "($%d,ST_SetSRID(ST_MakePoint($%d,$%d),4326)::geography,$%d,$%d,$%d,$%d,$%d,$%d,$%d,$%d,$%d,$%d,$%d,$%d,$%d)",
+				p+1, p+2, p+3, p+4, p+5, p+6, p+7, p+8, p+9, p+10, p+11, p+12, p+13, p+14, p+15, p+16)
 
 			eventDate, _ := time.Parse("2006-01-02", e.EventDate)
-			acledTimestamp, _ := time.Parse("2006-01-02", e.Timestamp)
-			if acledTimestamp.IsZero() {
-				acledTimestamp = eventDate
+			// ACLED timestamps are Unix seconds.
+			acledTimestamp := eventDate
+			if seconds, err := strconv.ParseInt(e.Timestamp, 10, 64); err == nil {
+				acledTimestamp = time.Unix(seconds, 0)
 			}
 
-			args = append(args, e.ID, e.Lng, e.Lat, eventDate, e.EventType, e.SubEventType, e.Actor1, e.Actor2, e.Country, e.Admin1, e.Location, e.Fatalities, e.Notes, e.Source, now)
+			args = append(args, e.ID, e.Lng, e.Lat, eventDate, e.EventType, e.SubEventType, e.Actor1, e.Actor2, e.Country, e.Admin1, e.Location, e.Fatalities, e.Notes, e.Source, acledTimestamp, now)
 		}
 
 		_, err := w.pool.Exec(ctx, sb.String(), args...)
