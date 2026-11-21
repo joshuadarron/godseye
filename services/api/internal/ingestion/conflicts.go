@@ -7,6 +7,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -18,7 +19,8 @@ import (
 )
 
 const (
-	acledBaseURL           = "https://api.acleddata.com/acled/read"
+	acledReadURL           = "https://acleddata.com/api/acled/read"
+	acledTokenURL          = "https://acleddata.com/oauth/token"
 	conflictPollInterval   = 15 * time.Minute
 	conflictRedisChannel   = "channel:conflicts"
 )
@@ -30,7 +32,7 @@ type acledResponse struct {
 }
 
 type acledEvent struct {
-	DataID       json.Number `json:"data_id"`
+	EventID      string      `json:"event_id_cnty"`
 	EventDate    string      `json:"event_date"`
 	EventType    string      `json:"event_type"`
 	SubEventType string      `json:"sub_event_type"`
@@ -39,12 +41,31 @@ type acledEvent struct {
 	Country      string      `json:"country"`
 	Admin1       string      `json:"admin1"`
 	Location     string      `json:"location"`
-	Latitude     string      `json:"latitude"`
-	Longitude    string      `json:"longitude"`
-	Fatalities   string      `json:"fatalities"`
+	Latitude     looseString `json:"latitude"`
+	Longitude    looseString `json:"longitude"`
+	Fatalities   looseString `json:"fatalities"`
 	Notes        string      `json:"notes"`
 	Source       string      `json:"source"`
-	Timestamp    string      `json:"timestamp"`
+	Timestamp    looseString `json:"timestamp"`
+}
+
+// looseString holds a JSON string or number as text. ACLED documents these
+// fields as numbers but has also sent them as strings.
+type looseString string
+
+// UnmarshalJSON accepts a string, a number or null.
+func (s *looseString) UnmarshalJSON(data []byte) error {
+	var text string
+	if err := json.Unmarshal(data, &text); err == nil {
+		*s = looseString(text)
+		return nil
+	}
+	var number json.Number
+	if err := json.Unmarshal(data, &number); err != nil {
+		return err
+	}
+	*s = looseString(number.String())
+	return nil
 }
 
 // ConflictWorker polls the ACLED API and publishes armed conflict events.
@@ -52,29 +73,34 @@ type ConflictWorker struct {
 	pool     *pgxpool.Pool
 	rdb      *redis.Client
 	client   *http.Client
-	apiKey   string
-	email    string
+	username string
+	password string
 	prev     map[string]models.ConflictEntity
 	failures int
+
+	// OAuth2 token state.
+	accessToken string
+	tokenExpiry time.Time
 }
 
-// NewConflictWorker creates a new ConflictWorker.
-func NewConflictWorker(pool *pgxpool.Pool, rdb *redis.Client, apiKey, email string) *ConflictWorker {
+// NewConflictWorker creates a new ConflictWorker. The username and password are
+// those of a myACLED account; without both, the worker is disabled.
+func NewConflictWorker(pool *pgxpool.Pool, rdb *redis.Client, username, password string) *ConflictWorker {
 	return &ConflictWorker{
-		pool:   pool,
-		rdb:    rdb,
-		client: NewHTTPClient(30 * time.Second),
-		apiKey: apiKey,
-		email:  email,
-		prev:   make(map[string]models.ConflictEntity),
+		pool:     pool,
+		rdb:      rdb,
+		client:   NewHTTPClient(30 * time.Second),
+		username: username,
+		password: password,
+		prev:     make(map[string]models.ConflictEntity),
 	}
 }
 
 func (w *ConflictWorker) Name() string { return "conflicts" }
 
 func (w *ConflictWorker) Start(ctx context.Context) error {
-	if w.apiKey == "" || w.email == "" {
-		slog.Warn("ACLED API key or email not set — conflicts worker disabled")
+	if w.username == "" || w.password == "" {
+		slog.Warn("ACLED username or password not set — conflicts worker disabled")
 		<-ctx.Done()
 		return nil
 	}
@@ -159,19 +185,70 @@ func (w *ConflictWorker) tick(ctx context.Context) {
 	w.persist(ctx, entities)
 }
 
+// ensureToken signs in to ACLED unless the current access token is still valid.
+func (w *ConflictWorker) ensureToken(ctx context.Context) error {
+	if w.accessToken != "" && time.Now().Before(w.tokenExpiry) {
+		return nil
+	}
+
+	form := url.Values{
+		"username":   {w.username},
+		"password":   {w.password},
+		"grant_type": {"password"},
+		"client_id":  {"acled"},
+		"scope":      {"authenticated"},
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, acledTokenURL, strings.NewReader(form.Encode()))
+	if err != nil {
+		return fmt.Errorf("create token request: %w", err)
+	}
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+
+	resp, err := w.client.Do(req)
+	if err != nil {
+		return fmt.Errorf("token request: %w", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("token request failed: %d", resp.StatusCode)
+	}
+
+	var tok tokenResponse
+	if err := json.NewDecoder(resp.Body).Decode(&tok); err != nil {
+		return fmt.Errorf("decode token response: %w", err)
+	}
+	if tok.AccessToken == "" {
+		return fmt.Errorf("token response has no access token")
+	}
+
+	w.accessToken = tok.AccessToken
+	w.tokenExpiry = time.Now().Add(time.Duration(tok.ExpiresIn)*time.Second - tokenRefreshBuffer)
+	return nil
+}
+
 func (w *ConflictWorker) fetch(ctx context.Context) ([]models.ConflictEntity, error) {
+	if err := w.ensureToken(ctx); err != nil {
+		return nil, err
+	}
+
 	// Query last 7 days of events.
 	now := time.Now().UTC()
 	startDate := now.AddDate(0, 0, -7).Format("2006-01-02")
 	endDate := now.Format("2006-01-02")
 
-	url := fmt.Sprintf("%s?key=%s&email=%s&event_date=%s|%s&event_date_where=BETWEEN&limit=5000",
-		acledBaseURL, w.apiKey, w.email, startDate, endDate)
+	query := url.Values{
+		"_format":          {"json"},
+		"event_date":       {startDate + "|" + endDate},
+		"event_date_where": {"BETWEEN"},
+		"limit":            {"5000"},
+	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, acledReadURL+"?"+query.Encode(), nil)
 	if err != nil {
 		return nil, fmt.Errorf("create request: %w", err)
 	}
+	req.Header.Set("Authorization", "Bearer "+w.accessToken)
 
 	resp, err := w.client.Do(req)
 	if err != nil {
@@ -179,6 +256,10 @@ func (w *ConflictWorker) fetch(ctx context.Context) ([]models.ConflictEntity, er
 	}
 	defer resp.Body.Close()
 
+	if resp.StatusCode == http.StatusUnauthorized {
+		// Sign in again on the next attempt.
+		w.accessToken = ""
+	}
 	if resp.StatusCode == http.StatusTooManyRequests {
 		return nil, fmt.Errorf("rate limited (429)")
 	}
@@ -195,22 +276,25 @@ func (w *ConflictWorker) fetch(ctx context.Context) ([]models.ConflictEntity, er
 	if err := json.Unmarshal(body, &acledResp); err != nil {
 		return nil, fmt.Errorf("unmarshal: %w", err)
 	}
+	if acledResp.Status != http.StatusOK {
+		return nil, fmt.Errorf("unexpected status in response body: %d", acledResp.Status)
+	}
 
 	entities := make([]models.ConflictEntity, 0, len(acledResp.Data))
 	for _, ev := range acledResp.Data {
-		lat, err := strconv.ParseFloat(ev.Latitude, 64)
+		lat, err := strconv.ParseFloat(string(ev.Latitude), 64)
 		if err != nil || lat < -90 || lat > 90 {
 			continue
 		}
-		lng, err := strconv.ParseFloat(ev.Longitude, 64)
+		lng, err := strconv.ParseFloat(string(ev.Longitude), 64)
 		if err != nil || lng < -180 || lng > 180 {
 			continue
 		}
 
-		fatalities, _ := strconv.Atoi(ev.Fatalities)
+		fatalities, _ := strconv.Atoi(string(ev.Fatalities))
 
 		entities = append(entities, models.ConflictEntity{
-			ID:           ev.DataID.String(),
+			ID:           ev.EventID,
 			Lat:          lat,
 			Lng:          lng,
 			EventDate:    ev.EventDate,
@@ -224,7 +308,7 @@ func (w *ConflictWorker) fetch(ctx context.Context) ([]models.ConflictEntity, er
 			Fatalities:   fatalities,
 			Notes:        ev.Notes,
 			Source:        ev.Source,
-			Timestamp:    ev.Timestamp,
+			Timestamp:    string(ev.Timestamp),
 		})
 	}
 

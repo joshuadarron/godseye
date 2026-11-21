@@ -100,7 +100,7 @@ func main() {
 	satelliteWorker := ingestion.NewSatelliteWorker(pool, rdb)
 	vesselWorker := ingestion.NewVesselWorker(pool, rdb, cfg.AISStreamAPIKey)
 	earthquakeWorker := ingestion.NewEarthquakeWorker(pool, rdb)
-	conflictWorker := ingestion.NewConflictWorker(pool, rdb, cfg.ACLEDAPIKey, cfg.ACLEDEmail)
+	conflictWorker := ingestion.NewConflictWorker(pool, rdb, cfg.ACLEDUsername, cfg.ACLEDPassword)
 	mgr := ingestion.NewManager(flightWorker, satelliteWorker, vesselWorker, earthquakeWorker, conflictWorker)
 	go mgr.StartAll(ctx)
 

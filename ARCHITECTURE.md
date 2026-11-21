@@ -281,7 +281,7 @@ erDiagram
   }
 
   conflicts {
-    text acled_id "ACLED data_id"
+    text acled_id "ACLED event_id_cnty"
     geography position "POINT(lng lat) · SRID 4326"
     date event_date
     text event_type

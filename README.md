@@ -161,8 +161,8 @@ JWT_SECRET=                # must match the auth service
 OPENSKY_CLIENT_ID=         # https://opensky-network.org/
 OPENSKY_CLIENT_SECRET=
 AISSTREAM_API_KEY=         # https://aisstream.io/
-ACLED_API_KEY=             # https://acleddata.com/
-ACLED_EMAIL=
+ACLED_USERNAME=            # myACLED sign-in, https://acleddata.com/
+ACLED_PASSWORD=
 MEMGRAPH_BOLT_URL=bolt://localhost:7687
 ALLOWED_ORIGINS=http://localhost:5173
 ```
