@@ -43,6 +43,9 @@ func TestGetNearby_ReturnsResults(t *testing.T) {
 		if n.ID == "" || n.Type == "" {
 			t.Errorf("empty field in nearby entity: %+v", n)
 		}
+		if n.DistKm <= 0 || n.DistKm > 50 {
+			t.Errorf("distance to %s = %v km, want about 11 or 22", n.ID, n.DistKm)
+		}
 	}
 }
 

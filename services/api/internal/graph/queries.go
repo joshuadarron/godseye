@@ -25,13 +25,14 @@ func (c *Client) GetNearby(ctx context.Context, id string, maxHops int) ([]Nearb
 
 	query := fmt.Sprintf(`
 MATCH (a {id: $id})-[r:NEAR*1..%d]-(b)
+WITH b, last(r) AS hop
 RETURN b.id AS id,
        labels(b)[0] AS type,
        b.lat AS lat,
        b.lng AS lng,
        b.heading AS heading,
        b.altitude AS altitude,
-       r[-1].distKm AS distKm
+       hop.distKm AS distKm
 ORDER BY distKm ASC
 LIMIT 50
 `, maxHops)
