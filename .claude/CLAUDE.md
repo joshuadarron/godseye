@@ -149,16 +149,16 @@ with the API. See `ARCHITECTURE.md` for the detailed diagrams.
 
 Actual worker intervals, from `services/api/internal/ingestion/`:
 
-| Layer             | Update Interval                        | Status  |
-| ----------------- | -------------------------------------- | ------- |
-| Flights           | 10 s poll (OpenSky)                    | live    |
-| Satellites        | 1 s SGP4 propagation, 24 h TLE refresh | live    |
-| Vessels           | AIS stream, 5 s publish / 30 s persist | live    |
-| Earthquakes       | 5 min poll (USGS)                      | live    |
-| Conflicts         | 15 min poll (ACLED)                    | live    |
-| Trains            | 5–10 s (target)                        | planned |
-| Weather / GDELT   | Real-time / 15 min (target)            | planned |
-| Sports / Concerts | 15 min (target)                        | planned |
+| Layer             | Update Interval                         | Status  |
+| ----------------- | --------------------------------------- | ------- |
+| Flights           | 90 s poll (OpenSky), 15 min without key | live    |
+| Satellites        | 1 s SGP4 propagation, 24 h TLE refresh  | live    |
+| Vessels           | AIS stream, 5 s publish / 30 s persist  | live    |
+| Earthquakes       | 5 min poll (USGS)                       | live    |
+| Conflicts         | 15 min poll (ACLED)                     | live    |
+| Trains            | 5–10 s (target)                         | planned |
+| Weather / GDELT   | Real-time / 15 min (target)             | planned |
+| Sports / Concerts | 15 min (target)                         | planned |
 
 ---
 

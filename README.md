@@ -67,7 +67,7 @@ Open **http://localhost:5173** — you should see a 3D globe with live flights a
 
 | Layer               | Source                            | Interval       | Status   |
 | ------------------- | --------------------------------- | -------------- | -------- |
-| Flights             | OpenSky Network (ADS-B)           | 10 s           | **Live** |
+| Flights             | OpenSky Network (ADS-B)           | 90 s           | **Live** |
 | Satellites          | CelesTrak TLE + SGP4              | 1 s (computed) | **Live** |
 | Vessels             | AISStream (AIS)                   | 5 s            | **Live** |
 | Trains              | OpenRailwayMap, Transitland, GTFS | 5-10 s         | Planned  |
