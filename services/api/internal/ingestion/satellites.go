@@ -121,6 +121,7 @@ func (w *SatelliteWorker) fetchTLEs(ctx context.Context) error {
 		return fmt.Errorf("response held no TLEs")
 	}
 
+	w.publishDropped(ctx, records)
 	w.sats = records
 	slog.Info("loaded TLEs", "count", len(records))
 
@@ -128,6 +129,28 @@ func (w *SatelliteWorker) fetchTLEs(ctx context.Context) error {
 	w.persistTLEs(ctx, records)
 
 	return nil
+}
+
+// publishDropped tells clients and the graph to remove every satellite that is
+// loaded now but missing from the next catalogue.
+func (w *SatelliteWorker) publishDropped(ctx context.Context, next []tleRecord) {
+	kept := make(map[int]bool, len(next))
+	for _, rec := range next {
+		kept[rec.noradID] = true
+	}
+
+	var dropped []any
+	for _, rec := range w.sats {
+		if !kept[rec.noradID] {
+			dropped = append(dropped, models.SatelliteEntity{ID: strconv.Itoa(rec.noradID)})
+		}
+	}
+	if len(dropped) == 0 {
+		return
+	}
+	if err := PublishDelta(ctx, w.rdb, satelliteRedisChannel, "satellites", "remove", dropped); err != nil {
+		LogPublishError("satellites", err)
+	}
 }
 
 // parseTLEStream reads 3-line TLE format: name, line1, line2 repeating.

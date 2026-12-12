@@ -201,7 +201,7 @@ func (w *VesselWorker) run(ctx context.Context) error {
 			w.persist(ctx)
 
 		case <-evictTicker.C:
-			w.evictStale()
+			w.evictStale(ctx)
 		}
 	}
 }
@@ -283,20 +283,28 @@ func (w *VesselWorker) handleMessage(data []byte) {
 	}
 }
 
-// evictStale removes vessels that haven't been updated in 30 minutes.
-func (w *VesselWorker) evictStale() {
-	w.mu.Lock()
-	defer w.mu.Unlock()
+// evictStale removes vessels that haven't been updated in 30 minutes, and tells
+// clients and the graph to remove them too.
+func (w *VesselWorker) evictStale(ctx context.Context) {
 	cutoff := time.Now().Add(-30 * time.Minute)
-	evicted := 0
+	var evicted []any
+
+	w.mu.Lock()
 	for id, v := range w.vessels {
 		if v.updated.Before(cutoff) {
 			delete(w.vessels, id)
-			evicted++
+			evicted = append(evicted, models.VesselEntity{ID: id})
 		}
 	}
-	if evicted > 0 {
-		slog.Info("evicted stale vessels", "count", evicted, "remaining", len(w.vessels))
+	remaining := len(w.vessels)
+	w.mu.Unlock()
+
+	if len(evicted) == 0 {
+		return
+	}
+	slog.Info("evicted stale vessels", "count", len(evicted), "remaining", remaining)
+	if err := PublishDelta(ctx, w.rdb, vesselRedisChannel, "vessels", "remove", evicted); err != nil {
+		LogPublishError("vessels", err)
 	}
 }
 
