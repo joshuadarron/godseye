@@ -6,6 +6,8 @@ import (
 	"net/http"
 	"testing"
 	"time"
+
+	"github.com/joshuadarron/godseye/services/api/internal/db/dbtest"
 )
 
 // newFakeFlightWorker answers token requests with a valid token and state
@@ -110,5 +112,27 @@ func TestFlightFetchSendsARejectedTokenOnce(t *testing.T) {
 	}
 	if w.accessToken != "" {
 		t.Error("the rejected token was kept")
+	}
+}
+
+func TestFlightChangesAreSentAgainAfterAFailedPublish(t *testing.T) {
+	rdb, recorder := newRecordingRedis(t)
+	w := newFakeFlightWorker("id", func(*http.Request) (*http.Response, error) {
+		return jsonResponse(200, `{"time":1,"states":[
+			["abc123","TEST1","Nowhere",1,1,10.0,50.0,1000,false,200,90,0,null,1000,null,false,0]]}`), nil
+	})
+	w.pool, w.rdb = dbtest.NewPool(t), rdb
+
+	recorder.err = errors.New("redis is down")
+	w.tick(context.Background())
+	recorder.err = nil
+	w.tick(context.Background())
+	w.tick(context.Background())
+
+	if len(recorder.deltas) != 1 {
+		t.Fatalf("published %d deltas, want 1 after Redis came back", len(recorder.deltas))
+	}
+	if d := recorder.deltas[0]; d.Action != "upsert" || len(d.Entities) != 1 || d.Entities[0].ID != "abc123" {
+		t.Errorf("published %+v, want an upsert of abc123", d)
 	}
 }

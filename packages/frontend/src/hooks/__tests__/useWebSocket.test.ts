@@ -1,13 +1,19 @@
-import { beforeEach, describe, it, expect } from 'vitest'
+import { act, renderHook } from '@testing-library/react'
+import { afterEach, beforeEach, describe, it, expect, vi } from 'vitest'
 import type { DeltaMessage, Entity } from '../../types/common'
+import { useConflictStore } from '../../stores/conflictStore'
 import { useFlightStore } from '../../stores/flightStore'
 import {
+  RESYNC_WINDOW_MS,
   backoffDelay,
   bufferDelta,
   buildProtocols,
   flushDeltas,
+  useWebSocket,
   type PendingDeltas,
 } from '../useWebSocket'
+
+vi.mock('../../config', () => ({ config: { wsUrl: 'ws://test/ws' } }))
 
 function entity(id: string): Entity {
   return { id, lat: 0, lng: 0 }
@@ -92,6 +98,90 @@ describe('flushDeltas', () => {
 
     expect(() => flushDeltas(pending)).not.toThrow()
     expect(pending.size).toBe(0)
+  })
+})
+
+describe('useWebSocket reconnecting', () => {
+  /** Stands in for the browser's WebSocket; the newest one is sockets.at(-1). */
+  class FakeSocket {
+    static readonly OPEN = 1
+    onopen?: () => void
+    onclose?: () => void
+    onmessage?: (event: { data: string }) => void
+    constructor() {
+      sockets.push(this)
+    }
+    close() {
+      this.onclose?.()
+    }
+  }
+  let sockets: FakeSocket[] = []
+
+  const open = () => act(() => sockets.at(-1)!.onopen!())
+  const receive = (msg: DeltaMessage) =>
+    act(() => {
+      sockets.at(-1)!.onmessage!({ data: JSON.stringify(msg) })
+      vi.advanceTimersByTime(50)
+    })
+  const ids = (store: typeof useFlightStore | typeof useConflictStore) => [
+    ...store.getState().entities.keys(),
+  ]
+
+  beforeEach(() => {
+    sockets = []
+    useFlightStore.getState().clear()
+    useConflictStore.getState().clear()
+    vi.useFakeTimers()
+    vi.stubGlobal('WebSocket', FakeSocket)
+  })
+
+  afterEach(() => {
+    vi.useRealTimers()
+    vi.unstubAllGlobals()
+  })
+
+  it('drops entities that went away while disconnected, and keeps the rest', () => {
+    const { unmount } = renderHook(() => useWebSocket())
+    open()
+    receive(delta('flights', 'upsert', 'stays', 'landed'))
+    receive(delta('conflicts', 'upsert', 'expired'))
+    act(() => vi.advanceTimersByTime(RESYNC_WINDOW_MS))
+
+    act(() => {
+      sockets.at(-1)!.close()
+      vi.advanceTimersByTime(backoffDelay(0))
+    })
+    expect(sockets).toHaveLength(2)
+    open()
+    receive(delta('flights', 'upsert', 'stays', 'new'))
+
+    // Nothing disappears until the server has had time to resend everything.
+    expect(ids(useFlightStore)).toEqual(['stays', 'landed', 'new'])
+    act(() => vi.advanceTimersByTime(RESYNC_WINDOW_MS))
+
+    expect(ids(useFlightStore)).toEqual(['stays', 'new'])
+    expect(ids(useConflictStore)).toEqual([])
+    unmount()
+  })
+
+  it('does not drop anything when the connection closes before the window ends', () => {
+    const { unmount } = renderHook(() => useWebSocket())
+    open()
+    receive(delta('flights', 'upsert', 'a'))
+    act(() => vi.advanceTimersByTime(RESYNC_WINDOW_MS))
+
+    act(() => {
+      sockets.at(-1)!.close()
+      vi.advanceTimersByTime(backoffDelay(0))
+    })
+    open()
+    act(() => {
+      sockets.at(-1)!.close()
+      vi.advanceTimersByTime(RESYNC_WINDOW_MS)
+    })
+
+    expect(ids(useFlightStore)).toEqual(['a'])
+    unmount()
   })
 })
 

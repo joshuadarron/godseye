@@ -3,6 +3,7 @@ package broadcast
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"log/slog"
 	"sync"
 	"sync/atomic"
@@ -23,6 +24,11 @@ type Client struct {
 	b      *Broadcaster
 	bounds atomic.Pointer[models.ViewportBounds]
 
+	// snapshotDue wakes WritePump to send a snapshot, and fullSnapshot widens
+	// the next one from the spatial layers to all of them.
+	snapshotDue  chan struct{}
+	fullSnapshot atomic.Bool
+
 	// UserID is the authenticated user's ID, if a valid token was provided
 	// during the WebSocket upgrade. Empty string means anonymous.
 	UserID string
@@ -31,15 +37,57 @@ type Client struct {
 // NewClient creates a new Client with a buffered send channel.
 func NewClient(conn *websocket.Conn, b *Broadcaster) *Client {
 	return &Client{
-		conn: conn,
-		send: make(chan []byte, 64),
-		b:    b,
+		conn:        conn,
+		send:        make(chan []byte, 64),
+		b:           b,
+		snapshotDue: make(chan struct{}, 1),
 	}
 }
 
 // Bounds returns the client's current viewport bounds, or nil if not yet reported.
 func (c *Client) Bounds() *models.ViewportBounds {
 	return c.bounds.Load()
+}
+
+// requestSnapshot asks WritePump to send the current state. Requests made before
+// it gets there are merged into one.
+func (c *Client) requestSnapshot(everything bool) {
+	if everything {
+		c.fullSnapshot.Store(true)
+	}
+	select {
+	case c.snapshotDue <- struct{}{}:
+	default:
+	}
+}
+
+// writeSnapshot sends the current state. It writes to the connection directly,
+// because a large snapshot would overflow the send buffer and get the client
+// dropped as slow.
+func (c *Client) writeSnapshot(ctx context.Context) error {
+	// Messages already waiting are older than the snapshot, so they go first.
+	for range len(c.send) {
+		msg, ok := <-c.send
+		if !ok {
+			return errors.New("client unregistered")
+		}
+		if err := c.write(ctx, msg); err != nil {
+			return err
+		}
+	}
+	for _, msg := range c.b.snapshot(c.Bounds(), c.fullSnapshot.Swap(false)) {
+		if err := c.write(ctx, msg); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// write sends one message, giving up after 10 seconds.
+func (c *Client) write(ctx context.Context, msg []byte) error {
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	return c.conn.Write(ctx, websocket.MessageText, msg)
 }
 
 // trySend queues a message without blocking and reports whether the client kept
@@ -79,17 +127,18 @@ func (c *Client) WritePump(ctx context.Context) {
 		select {
 		case <-ctx.Done():
 			return
+		case <-c.snapshotDue:
+			if err := c.writeSnapshot(ctx); err != nil {
+				slog.Warn("failed to write snapshot to websocket", "error", err)
+				return
+			}
 		case msg, ok := <-c.send:
 			if !ok {
 				// Send channel was closed.
 				return
 			}
 
-			writeCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-			err := c.conn.Write(writeCtx, websocket.MessageText, msg)
-			cancel()
-
-			if err != nil {
+			if err := c.write(ctx, msg); err != nil {
 				slog.Warn("failed to write to websocket", "error", err)
 				return
 			}
@@ -131,6 +180,7 @@ func (c *Client) ReadPump(ctx context.Context) {
 			}
 			b := msg.Bounds
 			c.bounds.Store(&b)
+			c.requestSnapshot(false)
 			slog.Debug("client viewport updated",
 				"west", b.West, "south", b.South,
 				"east", b.East, "north", b.North)

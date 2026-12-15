@@ -142,11 +142,10 @@ func (w *FlightWorker) tick(ctx context.Context) time.Duration {
 		}
 	}
 
-	w.prev = current
-
 	// Publish upserts.
+	published := true
 	if len(upserts) > 0 {
-		w.publish(ctx, "upsert", upserts)
+		published = w.publish(ctx, "upsert", upserts)
 	}
 
 	// Publish removals.
@@ -155,7 +154,13 @@ func (w *FlightWorker) tick(ctx context.Context) time.Duration {
 		for _, id := range removeIDs {
 			removes = append(removes, models.FlightEntity{ID: id})
 		}
-		w.publish(ctx, "remove", removes)
+		published = w.publish(ctx, "remove", removes) && published
+	}
+
+	// After a failed publish, keep the old state so the next tick sends the same
+	// changes again.
+	if published {
+		w.prev = current
 	}
 
 	// Persist to database.
@@ -355,7 +360,8 @@ func toFloat64(v interface{}) (float64, bool) {
 	}
 }
 
-func (w *FlightWorker) publish(ctx context.Context, action string, entities []models.FlightEntity) {
+// publish sends a delta and reports whether it succeeded.
+func (w *FlightWorker) publish(ctx context.Context, action string, entities []models.FlightEntity) bool {
 	anyEntities := make([]any, len(entities))
 	for i, e := range entities {
 		anyEntities[i] = e
@@ -363,7 +369,9 @@ func (w *FlightWorker) publish(ctx context.Context, action string, entities []mo
 
 	if err := PublishDelta(ctx, w.rdb, flightRedisChannel, "flights", action, anyEntities); err != nil {
 		LogPublishError("flights", err)
+		return false
 	}
+	return true
 }
 
 func (w *FlightWorker) persist(ctx context.Context, entities []models.FlightEntity) {

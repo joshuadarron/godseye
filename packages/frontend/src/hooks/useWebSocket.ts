@@ -16,6 +16,13 @@ export type ConnectionStatus = 'connecting' | 'connected' | 'disconnected'
 
 const MAX_BACKOFF_MS = 30_000
 
+/**
+ * How long after connecting to wait before dropping entities the server has not
+ * sent again. It resends every layer within about 5 seconds; the rest is slack
+ * for slow connections.
+ */
+export const RESYNC_WINDOW_MS = 30_000
+
 // Module-level WebSocket reference for use outside React components.
 let activeWs: WebSocket | null = null
 
@@ -72,6 +79,35 @@ export function flushDeltas(pending: PendingDeltas): void {
   pending.clear()
 }
 
+/** The ids upserted since the connection opened, by layer. */
+export type SeenIds = Map<string, Set<string>>
+
+/** Records the entities a message upserts. */
+export function markSeen(seen: SeenIds, msg: DeltaMessage): void {
+  if (msg.action !== 'upsert') return
+  let ids = seen.get(msg.layer)
+  if (!ids) {
+    ids = new Set()
+    seen.set(msg.layer, ids)
+  }
+  for (const entity of msg.entities) {
+    ids.add(entity.id)
+  }
+}
+
+/**
+ * Removes every stored entity that is not in `seen`. Removes sent while the
+ * client was disconnected are lost, so this is how those entities leave.
+ */
+export function removeUnseen(seen: SeenIds): void {
+  for (const [layer, store] of entityRegistry) {
+    const ids = seen.get(layer)
+    const { getEntities, processDeltas } = store.getState()
+    const gone = getEntities().filter((entity) => !ids?.has(entity.id))
+    if (gone.length > 0) processDeltas(gone, 'remove')
+  }
+}
+
 /** Exponential reconnect delay, doubling per attempt up to MAX_BACKOFF_MS. */
 export function backoffDelay(retries: number): number {
   return Math.min(1000 * 2 ** retries, MAX_BACKOFF_MS)
@@ -97,6 +133,10 @@ export function useWebSocket() {
   // rAF batching: buffer incoming changes and flush once per frame.
   const pendingRef = useRef<PendingDeltas>(new Map())
   const lastMessageRef = useRef<DeltaMessage | null>(null)
+
+  // Set from connecting until the stores have been reconciled.
+  const seenRef = useRef<SeenIds | null>(null)
+  const resyncTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const rafRef = useRef(0)
 
   const flush = useCallback(() => {
@@ -123,12 +163,21 @@ export function useWebSocket() {
       setStatus('connected')
       useConnectionStore.getState().setStatus('connected')
       retriesRef.current = 0
+
+      const seen: SeenIds = new Map()
+      seenRef.current = seen
+      resyncTimerRef.current = setTimeout(() => {
+        seenRef.current = null
+        flushDeltas(pendingRef.current)
+        removeUnseen(seen)
+      }, RESYNC_WINDOW_MS)
     }
 
     ws.onmessage = (event: MessageEvent) => {
       try {
         const msg = JSON.parse(event.data as string) as DeltaMessage
         bufferDelta(pendingRef.current, msg)
+        if (seenRef.current) markSeen(seenRef.current, msg)
         lastMessageRef.current = msg
         if (!rafRef.current) {
           rafRef.current = requestAnimationFrame(flush)
@@ -142,6 +191,8 @@ export function useWebSocket() {
       setStatus('disconnected')
       useConnectionStore.getState().setStatus('disconnected')
       activeWs = null
+      seenRef.current = null
+      if (resyncTimerRef.current) clearTimeout(resyncTimerRef.current)
 
       // Cleanup closes the socket, which fires this handler. Without the guard
       // we would schedule a reconnect after the cleanup already cleared the
@@ -172,6 +223,7 @@ export function useWebSocket() {
     return () => {
       unmountedRef.current = true
       if (timerRef.current) clearTimeout(timerRef.current)
+      if (resyncTimerRef.current) clearTimeout(resyncTimerRef.current)
       if (rafRef.current) cancelAnimationFrame(rafRef.current)
       wsRef.current?.close()
     }
