@@ -26,6 +26,11 @@ const (
 	propagateInterval     = 1 * time.Second
 	tleRefreshInterval    = 24 * time.Hour
 	satelliteBatchSize    = 2000
+
+	// Failed TLE fetches retry on these delays. CelesTrak blocks clients that
+	// request too often, so they are slower than the other workers'.
+	minTLEBackoff = 1 * time.Minute
+	maxTLEBackoff = 1 * time.Hour
 )
 
 // tleRecord holds a parsed TLE along with the go-satellite object.
@@ -59,20 +64,11 @@ func NewSatelliteWorker(pool *pgxpool.Pool, rdb *redis.Client) *SatelliteWorker 
 func (w *SatelliteWorker) Name() string { return "satellites" }
 
 func (w *SatelliteWorker) Start(ctx context.Context) error {
-	// Initial TLE fetch with backoff retry.
-	if err := w.fetchTLEs(ctx); err != nil {
-		w.tleFailures++
-		slog.Error("initial TLE fetch failed", "error", err, "failures", w.tleFailures)
-		// Continue anyway — will retry on next refresh cycle.
-	} else {
-		w.tleFailures = 0
-	}
+	refreshTimer := time.NewTimer(w.refreshTLEs(ctx))
+	defer refreshTimer.Stop()
 
 	propagateTicker := time.NewTicker(propagateInterval)
 	defer propagateTicker.Stop()
-
-	refreshTicker := time.NewTicker(tleRefreshInterval)
-	defer refreshTicker.Stop()
 
 	for {
 		select {
@@ -80,16 +76,23 @@ func (w *SatelliteWorker) Start(ctx context.Context) error {
 			return nil
 		case <-propagateTicker.C:
 			w.propagateAndPublish(ctx)
-		case <-refreshTicker.C:
-			if err := w.fetchTLEs(ctx); err != nil {
-				w.tleFailures++
-				bo := Backoff(w.tleFailures, time.Second, maxBackoffDuration)
-				slog.Error("TLE refresh failed", "error", err, "failures", w.tleFailures, "backoff", bo)
-			} else {
-				w.tleFailures = 0
-			}
+		case <-refreshTimer.C:
+			refreshTimer.Reset(w.refreshTLEs(ctx))
 		}
 	}
+}
+
+// refreshTLEs fetches the catalogue once and returns the wait before the next
+// fetch: the daily interval after a success, a short backoff after a failure.
+func (w *SatelliteWorker) refreshTLEs(ctx context.Context) time.Duration {
+	if err := w.fetchTLEs(ctx); err != nil {
+		w.tleFailures++
+		wait := Backoff(w.tleFailures, minTLEBackoff, maxTLEBackoff)
+		slog.Error("TLE fetch failed", "error", err, "failures", w.tleFailures, "retry_in", wait)
+		return wait
+	}
+	w.tleFailures = 0
+	return tleRefreshInterval
 }
 
 func (w *SatelliteWorker) fetchTLEs(ctx context.Context) error {
@@ -114,7 +117,11 @@ func (w *SatelliteWorker) fetchTLEs(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("parse TLEs: %w", err)
 	}
+	if len(records) == 0 {
+		return fmt.Errorf("response held no TLEs")
+	}
 
+	w.publishDropped(ctx, records)
 	w.sats = records
 	slog.Info("loaded TLEs", "count", len(records))
 
@@ -122,6 +129,28 @@ func (w *SatelliteWorker) fetchTLEs(ctx context.Context) error {
 	w.persistTLEs(ctx, records)
 
 	return nil
+}
+
+// publishDropped tells clients and the graph to remove every satellite that is
+// loaded now but missing from the next catalogue.
+func (w *SatelliteWorker) publishDropped(ctx context.Context, next []tleRecord) {
+	kept := make(map[int]bool, len(next))
+	for _, rec := range next {
+		kept[rec.noradID] = true
+	}
+
+	var dropped []any
+	for _, rec := range w.sats {
+		if !kept[rec.noradID] {
+			dropped = append(dropped, models.SatelliteEntity{ID: strconv.Itoa(rec.noradID)})
+		}
+	}
+	if len(dropped) == 0 {
+		return
+	}
+	if err := PublishDelta(ctx, w.rdb, satelliteRedisChannel, "satellites", "remove", dropped); err != nil {
+		LogPublishError("satellites", err)
+	}
 }
 
 // parseTLEStream reads 3-line TLE format: name, line1, line2 repeating.

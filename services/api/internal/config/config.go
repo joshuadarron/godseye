@@ -17,8 +17,8 @@ type Config struct {
 	AISHubUsername    string
 	AISStreamAPIKey   string
 
-	ACLEDAPIKey         string
-	ACLEDEmail          string
+	ACLEDUsername       string
+	ACLEDPassword       string
 	TicketmasterAPIKey  string
 	PredictHQAPIKey     string
 	OpenWeatherAPIKey   string
@@ -44,8 +44,8 @@ func Load() *Config {
 		AISHubUsername:    os.Getenv("AISHUB_USERNAME"),
 		AISStreamAPIKey:   os.Getenv("AISSTREAM_API_KEY"),
 
-		ACLEDAPIKey:         os.Getenv("ACLED_API_KEY"),
-		ACLEDEmail:          os.Getenv("ACLED_EMAIL"),
+		ACLEDUsername:       os.Getenv("ACLED_USERNAME"),
+		ACLEDPassword:       os.Getenv("ACLED_PASSWORD"),
 		TicketmasterAPIKey:  os.Getenv("TICKETMASTER_API_KEY"),
 		PredictHQAPIKey:     os.Getenv("PREDICTHQ_API_KEY"),
 		OpenWeatherAPIKey:   os.Getenv("OPENWEATHER_API_KEY"),

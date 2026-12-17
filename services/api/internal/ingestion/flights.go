@@ -3,10 +3,12 @@ package ingestion
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -17,9 +19,14 @@ import (
 )
 
 const (
-	openSkyURL         = "https://opensky-network.org/api/states/all"
-	openSkyTokenURL    = "https://auth.opensky-network.org/auth/realms/opensky-network/protocol/openid-connect/token"
-	flightPollInterval = 10 * time.Second
+	openSkyURL      = "https://opensky-network.org/api/states/all"
+	openSkyTokenURL = "https://auth.opensky-network.org/auth/realms/opensky-network/protocol/openid-connect/token"
+	// A global states request costs 4 OpenSky credits. Registered accounts get
+	// 4,000 a day and anonymous callers 400, so these intervals keep a full day
+	// of polling inside each allowance.
+	flightPollInterval          = 90 * time.Second
+	flightAnonymousPollInterval = 15 * time.Minute
+
 	flightRedisChannel = "channel:flights"
 	maxBackoffDuration = 5 * time.Minute
 	// Refresh the OAuth token 60 seconds before it expires to avoid mid-request expiry.
@@ -57,37 +64,60 @@ func NewFlightWorker(pool *pgxpool.Pool, rdb *redis.Client, clientID, clientSecr
 func (w *FlightWorker) Name() string { return "flights" }
 
 func (w *FlightWorker) Start(ctx context.Context) error {
-	ticker := time.NewTicker(flightPollInterval)
-	defer ticker.Stop()
-
-	// Fetch immediately on start, then every tick.
-	w.tick(ctx)
-
 	for {
+		wait := w.tick(ctx)
 		select {
 		case <-ctx.Done():
 			return nil
-		case <-ticker.C:
-			w.tick(ctx)
+		case <-time.After(wait):
 		}
 	}
 }
 
-func (w *FlightWorker) tick(ctx context.Context) {
-	entities, err := w.fetch(ctx)
-	if err != nil {
-		w.failures++
-		backoff := Backoff(w.failures, time.Second, maxBackoffDuration)
-		slog.Error("flight fetch failed", "error", err, "failures", w.failures, "backoff", backoff)
-		select {
-		case <-ctx.Done():
-		case <-time.After(backoff):
-		}
-		return
+// rateLimitError reports that OpenSky refused a request for lack of credits.
+type rateLimitError struct {
+	// retryAfter is how long OpenSky asked us to wait, or 0 if it did not say.
+	retryAfter time.Duration
+}
+
+func (e *rateLimitError) Error() string {
+	return fmt.Sprintf("rate limited (429), retry after %v", e.retryAfter)
+}
+
+// nextPoll returns how long to wait after a fetch that ended with err, and
+// keeps the count of consecutive failures.
+func (w *FlightWorker) nextPoll(err error) time.Duration {
+	interval := flightAnonymousPollInterval
+	if w.accessToken != "" {
+		interval = flightPollInterval
 	}
 
-	w.failures = 0
-	slog.Info("fetched flights", "count", len(entities))
+	if err == nil {
+		w.failures = 0
+		return interval
+	}
+
+	w.failures++
+	var limited *rateLimitError
+	if errors.As(err, &limited) {
+		if limited.retryAfter > 0 {
+			return limited.retryAfter
+		}
+		return interval
+	}
+	return Backoff(w.failures, time.Second, maxBackoffDuration)
+}
+
+// tick fetches and publishes once, and returns the wait before the next tick.
+func (w *FlightWorker) tick(ctx context.Context) time.Duration {
+	entities, err := w.fetch(ctx)
+	wait := w.nextPoll(err)
+	if err != nil {
+		slog.Error("flight fetch failed", "error", err, "failures", w.failures, "retry_in", wait)
+		return wait
+	}
+
+	slog.Info("fetched flights", "count", len(entities), "next_poll_in", wait)
 
 	// Build current state map.
 	current := make(map[string]models.FlightEntity, len(entities))
@@ -112,11 +142,10 @@ func (w *FlightWorker) tick(ctx context.Context) {
 		}
 	}
 
-	w.prev = current
-
 	// Publish upserts.
+	published := true
 	if len(upserts) > 0 {
-		w.publish(ctx, "upsert", upserts)
+		published = w.publish(ctx, "upsert", upserts)
 	}
 
 	// Publish removals.
@@ -125,11 +154,18 @@ func (w *FlightWorker) tick(ctx context.Context) {
 		for _, id := range removeIDs {
 			removes = append(removes, models.FlightEntity{ID: id})
 		}
-		w.publish(ctx, "remove", removes)
+		published = w.publish(ctx, "remove", removes) && published
+	}
+
+	// After a failed publish, keep the old state so the next tick sends the same
+	// changes again.
+	if published {
+		w.prev = current
 	}
 
 	// Persist to database.
 	w.persist(ctx, entities)
+	return wait
 }
 
 // openSkyResponse is the JSON structure returned by the OpenSky states/all endpoint.
@@ -208,17 +244,16 @@ func (w *FlightWorker) fetch(ctx context.Context) ([]models.FlightEntity, error)
 	}
 	defer resp.Body.Close()
 
-	// If we get a 401 with a token, invalidate it and retry anonymously.
+	// Drop a rejected token, so the next attempt requests a new one.
 	if resp.StatusCode == http.StatusUnauthorized && w.accessToken != "" {
-		resp.Body.Close()
-		slog.Warn("opensky bearer token rejected (401), retrying anonymously")
 		w.accessToken = ""
 		w.tokenExpiry = time.Time{}
-		return w.fetch(ctx)
+		return nil, fmt.Errorf("bearer token rejected (401)")
 	}
 
 	if resp.StatusCode == http.StatusTooManyRequests {
-		return nil, fmt.Errorf("rate limited (429)")
+		seconds, _ := strconv.Atoi(resp.Header.Get("X-Rate-Limit-Retry-After-Seconds"))
+		return nil, &rateLimitError{retryAfter: time.Duration(seconds) * time.Second}
 	}
 	if resp.StatusCode >= 500 {
 		return nil, fmt.Errorf("server error: %d", resp.StatusCode)
@@ -325,7 +360,8 @@ func toFloat64(v interface{}) (float64, bool) {
 	}
 }
 
-func (w *FlightWorker) publish(ctx context.Context, action string, entities []models.FlightEntity) {
+// publish sends a delta and reports whether it succeeded.
+func (w *FlightWorker) publish(ctx context.Context, action string, entities []models.FlightEntity) bool {
 	anyEntities := make([]any, len(entities))
 	for i, e := range entities {
 		anyEntities[i] = e
@@ -333,7 +369,9 @@ func (w *FlightWorker) publish(ctx context.Context, action string, entities []mo
 
 	if err := PublishDelta(ctx, w.rdb, flightRedisChannel, "flights", action, anyEntities); err != nil {
 		LogPublishError("flights", err)
+		return false
 	}
+	return true
 }
 
 func (w *FlightWorker) persist(ctx context.Context, entities []models.FlightEntity) {

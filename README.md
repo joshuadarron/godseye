@@ -67,7 +67,7 @@ Open **http://localhost:5173** — you should see a 3D globe with live flights a
 
 | Layer               | Source                            | Interval       | Status   |
 | ------------------- | --------------------------------- | -------------- | -------- |
-| Flights             | OpenSky Network (ADS-B)           | 10 s           | **Live** |
+| Flights             | OpenSky Network (ADS-B)           | 90 s           | **Live** |
 | Satellites          | CelesTrak TLE + SGP4              | 1 s (computed) | **Live** |
 | Vessels             | AISStream (AIS)                   | 5 s            | **Live** |
 | Trains              | OpenRailwayMap, Transitland, GTFS | 5-10 s         | Planned  |
@@ -127,7 +127,7 @@ docker compose up -d
 
 This spins up:
 
-- **TimescaleDB** (PostgreSQL + time-series) on port `5432`
+- **TimescaleDB** (PostgreSQL + time-series + PostGIS) on port `5432`
 - **Redis** (cache + pub/sub) on port `6379`
 - **Memgraph** (graph database, Bolt) on port `7687`
 
@@ -161,8 +161,8 @@ JWT_SECRET=                # must match the auth service
 OPENSKY_CLIENT_ID=         # https://opensky-network.org/
 OPENSKY_CLIENT_SECRET=
 AISSTREAM_API_KEY=         # https://aisstream.io/
-ACLED_API_KEY=             # https://acleddata.com/
-ACLED_EMAIL=
+ACLED_USERNAME=            # myACLED sign-in, https://acleddata.com/
+ACLED_PASSWORD=
 MEMGRAPH_BOLT_URL=bolt://localhost:7687
 ALLOWED_ORIGINS=http://localhost:5173
 ```
@@ -251,7 +251,7 @@ go test ./services/...   # Go tests (all services)
 pnpm test                # Frontend tests
 ```
 
-The auth service's database tests need a Postgres instance. They skip unless
+Both services have database tests that need a Postgres instance. They skip unless
 `TEST_DATABASE_URL` is set, so the commands above work without one. To run them:
 
 **macOS / Linux**
@@ -259,7 +259,7 @@ The auth service's database tests need a Postgres instance. They skip unless
 ```bash
 docker compose up -d
 TEST_DATABASE_URL=postgres://godseye:godseye@localhost:5432/globaltracker?sslmode=disable \
-  go test ./services/auth/...
+  go test ./services/api/... ./services/auth/...
 ```
 
 **Windows (PowerShell)** — PowerShell has no inline `VAR=value cmd` prefix, so
@@ -268,7 +268,7 @@ set the variable first:
 ```powershell
 docker compose up -d
 $env:TEST_DATABASE_URL = "postgres://godseye:godseye@localhost:5432/globaltracker?sslmode=disable"
-go test ./services/auth/...
+go test ./services/api/... ./services/auth/...
 ```
 
 `$env:` assignments persist for the rest of the shell session; clear with

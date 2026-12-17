@@ -18,7 +18,7 @@ graph TB
 
   subgraph Go["Go Backend · :8080"]
     subgraph Workers["Ingestion Workers · goroutines"]
-      FW["FlightWorker<br/><i>10s poll · OAuth2</i>"]
+      FW["FlightWorker<br/><i>90s poll · OAuth2</i>"]
       SW["SatelliteWorker<br/><i>24h TLE fetch · 1s propagate</i>"]
       VW["VesselWorker<br/><i>AIS stream · 5s publish · 30s persist</i>"]
       EW["EarthquakeWorker<br/><i>5m poll</i>"]
@@ -198,7 +198,7 @@ sequenceDiagram
   participant Store as Zustand Store
   participant Globe as CesiumJS Globe
 
-  loop Poll 10s flights · 5m earthquakes · 15m conflicts · 24h TLEs<br/>Vessels stream in, publish every 5s
+  loop Poll 90s flights · 5m earthquakes · 15m conflicts · 24h TLEs<br/>Vessels stream in, publish every 5s
     Worker->>API: Poll for data, or receive stream frame
     API-->>Worker: Raw response
     Worker->>Worker: Parse & diff against previous snapshot
@@ -281,7 +281,7 @@ erDiagram
   }
 
   conflicts {
-    text acled_id "ACLED data_id"
+    text acled_id "ACLED event_id_cnty"
     geography position "POINT(lng lat) · SRID 4326"
     date event_date
     text event_type

@@ -18,11 +18,15 @@ import (
 // so `go test ./...` still works on a machine without Docker.
 var testClient *graph.Client
 
+// memgraphImage is the image docker-compose.yml runs. Newer Memgraph versions
+// accept Cypher that this one rejects, so testing on another image hides errors.
+const memgraphImage = "memgraph/memgraph-platform:latest"
+
 func TestMain(m *testing.M) {
 	ctx := context.Background()
 
 	req := testcontainers.ContainerRequest{
-		Image:        "memgraph/memgraph:latest",
+		Image:        memgraphImage,
 		ExposedPorts: []string{"7687/tcp"},
 		WaitingFor:   wait.ForListeningPort("7687/tcp").WithStartupTimeout(60 * time.Second),
 	}

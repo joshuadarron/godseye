@@ -1,6 +1,19 @@
-import { describe, it, expect } from 'vitest'
+import { act, renderHook } from '@testing-library/react'
+import { afterEach, beforeEach, describe, it, expect, vi } from 'vitest'
 import type { DeltaMessage, Entity } from '../../types/common'
-import { groupDeltas, backoffDelay, buildProtocols } from '../useWebSocket'
+import { useConflictStore } from '../../stores/conflictStore'
+import { useFlightStore } from '../../stores/flightStore'
+import {
+  RESYNC_WINDOW_MS,
+  backoffDelay,
+  bufferDelta,
+  buildProtocols,
+  flushDeltas,
+  useWebSocket,
+  type PendingDeltas,
+} from '../useWebSocket'
+
+vi.mock('../../config', () => ({ config: { wsUrl: 'ws://test/ws' } }))
 
 function entity(id: string): Entity {
   return { id, lat: 0, lng: 0 }
@@ -10,75 +23,165 @@ function delta(layer: string, action: 'upsert' | 'remove', ...ids: string[]): De
   return { layer, action, entities: ids.map(entity) }
 }
 
-describe('groupDeltas', () => {
-  it('returns an empty map for no messages', () => {
-    expect(groupDeltas([]).size).toBe(0)
+describe('bufferDelta', () => {
+  it('keeps one change per entity however many messages arrive', () => {
+    // A hidden tab can receive messages for hours without a flush.
+    const pending: PendingDeltas = new Map()
+    for (let i = 0; i < 1_000; i++) {
+      bufferDelta(pending, delta('satellites', 'upsert', 'a', 'b'))
+    }
+
+    expect(pending.get('satellites')!.size).toBe(2)
   })
 
-  it('keys a single message by layer and action', () => {
-    const grouped = groupDeltas([delta('flights', 'upsert', 'a')])
-
-    expect([...grouped.keys()]).toEqual(['flights:upsert'])
-    expect(grouped.get('flights:upsert')).toEqual({
+  it('keeps the newest version of an entity', () => {
+    const pending: PendingDeltas = new Map()
+    bufferDelta(pending, delta('flights', 'upsert', 'a'))
+    bufferDelta(pending, {
+      layer: 'flights',
       action: 'upsert',
-      entities: [entity('a')],
+      entities: [{ id: 'a', lat: 5, lng: 6 }],
     })
+
+    expect(pending.get('flights')!.get('a')!.entity).toEqual({ id: 'a', lat: 5, lng: 6 })
   })
 
-  it('merges entities across messages for the same layer and action', () => {
-    const grouped = groupDeltas([
-      delta('flights', 'upsert', 'a', 'b'),
-      delta('flights', 'upsert', 'c'),
-    ])
+  it('keeps layers separate when ids collide', () => {
+    const pending: PendingDeltas = new Map()
+    bufferDelta(pending, delta('flights', 'upsert', 'a'))
+    bufferDelta(pending, delta('vessels', 'remove', 'a'))
 
-    expect(grouped.size).toBe(1)
-    const entities = grouped.get('flights:upsert')!.entities as Entity[]
-    expect(entities.map((e) => e.id)).toEqual(['a', 'b', 'c'])
+    expect(pending.get('flights')!.get('a')!.action).toBe('upsert')
+    expect(pending.get('vessels')!.get('a')!.action).toBe('remove')
+  })
+})
+
+describe('flushDeltas', () => {
+  beforeEach(() => useFlightStore.getState().clear())
+
+  const storedIds = () => [...useFlightStore.getState().entities.keys()]
+
+  it('applies upserts and removes, then empties the buffer', () => {
+    const pending: PendingDeltas = new Map()
+    bufferDelta(pending, delta('flights', 'upsert', 'a', 'b'))
+    flushDeltas(pending)
+    expect(storedIds()).toEqual(['a', 'b'])
+
+    bufferDelta(pending, delta('flights', 'remove', 'a'))
+    flushDeltas(pending)
+    expect(storedIds()).toEqual(['b'])
+    expect(pending.size).toBe(0)
   })
 
-  it('keeps upserts and removes for the same layer separate', () => {
-    // Collapsing these would turn a delete into an add, or vice versa.
-    const grouped = groupDeltas([delta('flights', 'upsert', 'a'), delta('flights', 'remove', 'b')])
+  it('keeps an entity that was removed and then came back', () => {
+    const pending: PendingDeltas = new Map()
+    bufferDelta(pending, delta('flights', 'upsert', 'a'))
+    bufferDelta(pending, delta('flights', 'remove', 'a'))
+    bufferDelta(pending, delta('flights', 'upsert', 'a'))
+    flushDeltas(pending)
 
-    expect(grouped.size).toBe(2)
-    expect(grouped.get('flights:upsert')!.action).toBe('upsert')
-    expect(grouped.get('flights:remove')!.action).toBe('remove')
+    expect(storedIds()).toEqual(['a'])
   })
 
-  it('keeps different layers separate', () => {
-    const grouped = groupDeltas([
-      delta('flights', 'upsert', 'a'),
-      delta('vessels', 'upsert', 'b'),
-      delta('satellites', 'upsert', 'c'),
-    ])
+  it('updates a store once per action, not once per message', () => {
+    const pending: PendingDeltas = new Map()
+    bufferDelta(pending, delta('flights', 'upsert', 'a'))
+    bufferDelta(pending, delta('flights', 'upsert', 'b'))
+    flushDeltas(pending)
 
-    expect([...grouped.keys()].sort()).toEqual([
-      'flights:upsert',
-      'satellites:upsert',
-      'vessels:upsert',
-    ])
+    expect(useFlightStore.getState().version).toBe(1)
   })
 
-  it('does not mutate the source messages when merging', () => {
-    const first = delta('flights', 'upsert', 'a')
-    const second = delta('flights', 'upsert', 'b')
+  it('ignores a layer with no store', () => {
+    const pending: PendingDeltas = new Map()
+    bufferDelta(pending, delta('trains', 'upsert', 'a'))
 
-    groupDeltas([first, second])
+    expect(() => flushDeltas(pending)).not.toThrow()
+    expect(pending.size).toBe(0)
+  })
+})
 
-    expect(first.entities).toHaveLength(1)
-    expect(second.entities).toHaveLength(1)
+describe('useWebSocket reconnecting', () => {
+  /** Stands in for the browser's WebSocket; the newest one is sockets.at(-1). */
+  class FakeSocket {
+    static readonly OPEN = 1
+    onopen?: () => void
+    onclose?: () => void
+    onmessage?: (event: { data: string }) => void
+    constructor() {
+      sockets.push(this)
+    }
+    close() {
+      this.onclose?.()
+    }
+  }
+  let sockets: FakeSocket[] = []
+
+  const open = () => act(() => sockets.at(-1)!.onopen!())
+  const receive = (msg: DeltaMessage) =>
+    act(() => {
+      sockets.at(-1)!.onmessage!({ data: JSON.stringify(msg) })
+      vi.advanceTimersByTime(50)
+    })
+  const ids = (store: typeof useFlightStore | typeof useConflictStore) => [
+    ...store.getState().entities.keys(),
+  ]
+
+  beforeEach(() => {
+    sockets = []
+    useFlightStore.getState().clear()
+    useConflictStore.getState().clear()
+    vi.useFakeTimers()
+    vi.stubGlobal('WebSocket', FakeSocket)
   })
 
-  it('preserves insertion order of groups', () => {
-    const grouped = groupDeltas([delta('vessels', 'upsert', 'a'), delta('flights', 'upsert', 'b')])
-
-    expect([...grouped.keys()]).toEqual(['vessels:upsert', 'flights:upsert'])
+  afterEach(() => {
+    vi.useRealTimers()
+    vi.unstubAllGlobals()
   })
 
-  it('handles messages carrying no entities', () => {
-    const grouped = groupDeltas([delta('flights', 'upsert')])
+  it('drops entities that went away while disconnected, and keeps the rest', () => {
+    const { unmount } = renderHook(() => useWebSocket())
+    open()
+    receive(delta('flights', 'upsert', 'stays', 'landed'))
+    receive(delta('conflicts', 'upsert', 'expired'))
+    act(() => vi.advanceTimersByTime(RESYNC_WINDOW_MS))
 
-    expect(grouped.get('flights:upsert')!.entities).toEqual([])
+    act(() => {
+      sockets.at(-1)!.close()
+      vi.advanceTimersByTime(backoffDelay(0))
+    })
+    expect(sockets).toHaveLength(2)
+    open()
+    receive(delta('flights', 'upsert', 'stays', 'new'))
+
+    // Nothing disappears until the server has had time to resend everything.
+    expect(ids(useFlightStore)).toEqual(['stays', 'landed', 'new'])
+    act(() => vi.advanceTimersByTime(RESYNC_WINDOW_MS))
+
+    expect(ids(useFlightStore)).toEqual(['stays', 'new'])
+    expect(ids(useConflictStore)).toEqual([])
+    unmount()
+  })
+
+  it('does not drop anything when the connection closes before the window ends', () => {
+    const { unmount } = renderHook(() => useWebSocket())
+    open()
+    receive(delta('flights', 'upsert', 'a'))
+    act(() => vi.advanceTimersByTime(RESYNC_WINDOW_MS))
+
+    act(() => {
+      sockets.at(-1)!.close()
+      vi.advanceTimersByTime(backoffDelay(0))
+    })
+    open()
+    act(() => {
+      sockets.at(-1)!.close()
+      vi.advanceTimersByTime(RESYNC_WINDOW_MS)
+    })
+
+    expect(ids(useFlightStore)).toEqual(['a'])
+    unmount()
   })
 })
 

@@ -49,6 +49,7 @@ DELETE r
 // buildProximityQuery generates Cypher that creates NEAR edges from the anchor entity
 // to all other entities within a configured radius.
 // Uses flat-earth approximation (1 degree lat ≈ 111 km) sufficient for proximity detection.
+// Squares are written as products because Memgraph 2.x has no power operator.
 func buildProximityQuery(entityType EntityType) string {
 	switch entityType {
 	case EntityFlight:
@@ -58,8 +59,8 @@ WHERE (b:Flight OR b:Vessel OR b:Satellite)
   AND b.id <> $id
   AND abs(a.lat - b.lat) < 5
   AND abs(a.lng - b.lng) < 5
-WITH a, b,
-     111.0 * sqrt((a.lat - b.lat)^2 + (cos(a.lat * pi() / 180.0) * (a.lng - b.lng))^2) AS distKm
+WITH a, b, a.lat - b.lat AS dLat, cos(a.lat * pi() / 180.0) * (a.lng - b.lng) AS dLng
+WITH a, b, 111.0 * sqrt(dLat * dLat + dLng * dLng) AS distKm
 WHERE distKm <= 500
 MERGE (a)-[r:NEAR]-(b)
 SET r.distKm = distKm,
@@ -72,8 +73,8 @@ WHERE (b:Satellite OR b:Flight)
   AND b.id <> $id
   AND abs(a.lat - b.lat) < 5
   AND abs(a.lng - b.lng) < 5
-WITH a, b,
-     111.0 * sqrt((a.lat - b.lat)^2 + (cos(a.lat * pi() / 180.0) * (a.lng - b.lng))^2) AS distKm
+WITH a, b, a.lat - b.lat AS dLat, cos(a.lat * pi() / 180.0) * (a.lng - b.lng) AS dLng
+WITH a, b, 111.0 * sqrt(dLat * dLat + dLng * dLng) AS distKm
 WHERE distKm <= 500
 MERGE (a)-[r:NEAR]-(b)
 SET r.distKm = distKm,
@@ -86,8 +87,8 @@ WHERE (b:Vessel OR b:Flight)
   AND b.id <> $id
   AND abs(a.lat - b.lat) < 2
   AND abs(a.lng - b.lng) < 2
-WITH a, b,
-     111.0 * sqrt((a.lat - b.lat)^2 + (cos(a.lat * pi() / 180.0) * (a.lng - b.lng))^2) AS distKm
+WITH a, b, a.lat - b.lat AS dLat, cos(a.lat * pi() / 180.0) * (a.lng - b.lng) AS dLng
+WITH a, b, 111.0 * sqrt(dLat * dLat + dLng * dLng) AS distKm
 WHERE distKm <= 100
 MERGE (a)-[r:NEAR]-(b)
 SET r.distKm = distKm,
